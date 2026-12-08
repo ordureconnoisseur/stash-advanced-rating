@@ -16,10 +16,13 @@ jobs:
 
       - name: Copy files
         run: |
+          # Start from an empty folder so files deleted here (the Python backend
+          # removed in 3.2.0) do not linger in the plugins repo.
+          rm -rf plugins-repo/plugins/advancedRating
           mkdir -p plugins-repo/plugins/advancedRating
           cp -r * plugins-repo/plugins/advancedRating/ 2>/dev/null || true
           # Strip dirs that should ship only on GitHub.
-          rm -rf plugins-repo/plugins/advancedRating/.github
+          rm -rf plugins-repo/plugins/advancedRating/.github plugins-repo/plugins/advancedRating/test
           # Strip the cloned plugins-repo that cp -r picked up — leaving it
           # creates an embedded git submodule reference.
           rm -rf plugins-repo/plugins/advancedRating/plugins-repo

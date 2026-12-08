@@ -9,6 +9,8 @@ This plugin supersedes two predecessor plugins:
 
 Existing settings from either predecessor are imported automatically the first time the plugin runs (see [Migration](#migration) below). Existing rating tags continue to work unchanged.
 
+Since 3.2.0 the plugin runs inside Stash's own JavaScript engine, so it needs no Python or pip packages, and saving a scene or performer no longer starts a separate program.
+
 ## Install
 
 ### Option 1 — Automatic (recommended)
