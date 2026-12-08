@@ -13,10 +13,17 @@
 
 var PLUGIN_ID = "advancedRating";
 
-var TAG_PATTERN = /^(.+?)\s*:\s*([0-5])$/;
+// "Face ★: 4" or, with half stars, "Face ★: 4.5". Half-step tags always count, whatever the setting.
+var TAG_PATTERN = /^(.+?)\s*:\s*(5|[0-4](?:\.5)?)$/;
 var TAG_SUFFIX = " ★";
 var STAR_PRECISION_MAP = { FULL: 20, HALF: 10, QUARTER: 5, TENTH: 1 };
 var MINIMUM_REQUIRED_TAGS = 1;
+
+// What the plugin does to the overall Stash rating, per domain (<prefix>overall_mode):
+//   auto   - set it whenever a criterion tag changes (the default, and the only behaviour before 3.3.0)
+//   manual - leave it alone on save; only the Process/Recalculate tasks set it
+//   off    - never touch it; the criteria are kept for their own sake
+var OVERALL_MODES = ["auto", "manual", "off"];
 
 var DOMAINS = {
   scene: {
@@ -163,6 +170,35 @@ function loadDomain(settings, domain) {
   return { groups: groups, criteria: loadCriteria(settings, d.criteria, groups, d.prefix) };
 }
 
+function loadOptions(settings, domain) {
+  var prefix = DOMAINS[domain].prefix;
+  var mode = String(settings[prefix + "overall_mode"] || "").trim().toLowerCase();
+  return {
+    mode: OVERALL_MODES.indexOf(mode) >= 0 ? mode : "auto",
+    halfStars: coerceBool(settings[prefix + "half_stars"], false),
+  };
+}
+
+// Level tag suffixes: "0".."5", plus "0.5".."4.5" with half stars.
+function levelNames(half) {
+  var out = [];
+  for (var i = 0; i <= 5; i++) {
+    out.push(String(i));
+    if (half && i < 5) out.push(i + ".5");
+  }
+  return out;
+}
+
+// False only when Stash says which fields the save changed and tag_ids is not one of them: then the
+// criteria cannot have changed, and a rating the user set by hand stays. Saves that do not say
+// (scans, identify) are treated as possible tag changes.
+function touchesTags(hook) {
+  var f = hook && (hook.inputFields || hook.InputFields);
+  if (!f || typeof f.length !== "number" || f.length === 0) return true;
+  for (var i = 0; i < f.length; i++) if (String(f[i]) === "tag_ids") return true;
+  return false;
+}
+
 function tagPrefix(criterion) {
   return criterion.name + TAG_SUFFIX;
 }
@@ -187,7 +223,7 @@ function calculateRating(entity, criteria, groups, precision) {
     if (!m) return;
     var c = byPrefix.hasOwnProperty(m[1].trim()) ? byPrefix[m[1].trim()] : null;
     if (!c || !hits.hasOwnProperty(c.group)) return;
-    hits[c.group].push([parseInt(m[2], 10), Number(c.weight)]);
+    hits[c.group].push([parseFloat(m[2]), Number(c.weight)]);
   });
 
   var total = 0;
@@ -342,6 +378,7 @@ function applyRating(domain, entity, dom, precision, verbose) {
 }
 
 function handleHook(domain, hook, settings, precision) {
+  if (loadOptions(settings, domain).mode !== "auto") return;
   var id = hook.id || hook.ID || (hook.input && hook.input.id);
   if (!id) {
     logAt("Error", "HANDLE HOOKS: Missing " + domain + " ID in hook context.");
@@ -361,6 +398,10 @@ function handleHook(domain, hook, settings, precision) {
 
 function processAll(domain, settings, precision) {
   var E = ENTITY[domain], noun = E.itemsField.toUpperCase();
+  if (loadOptions(settings, domain).mode === "off") {
+    logAt("Info", "PROCESS " + noun + ": Overall rating updates are turned off for " + E.itemsField + " in the plugin settings; nothing changed.");
+    return;
+  }
   logAt("Info", "PROCESSING ALL " + noun);
   var dom = loadDomain(settings, domain);
   var page = 1, seen = 0, changed = 0, total = 0;
@@ -422,6 +463,7 @@ function createTags(domain, settings) {
     logAt("Error", "CREATE TAGS: Failed to create or retrieve root tag.");
     return;
   }
+  var levels = levelNames(loadOptions(settings, domain).halfStars);
   loadDomain(settings, domain).criteria.filter(function (c) { return c.enabled; }).forEach(function (c) {
     var prefix = tagPrefix(c);
     var cat = findOrCreateTag(prefix, root.id);
@@ -429,9 +471,9 @@ function createTags(domain, settings) {
       logAt("Error", "CREATE TAGS: Failed to create '" + prefix + "', skipping.");
       return;
     }
-    for (var i = 0; i <= 5; i++) {
-      if (!findOrCreateTag(prefix + ": " + i, cat.id)) logAt("Error", "CREATE TAGS: Failed to create subtag '" + prefix + ": " + i + "'");
-    }
+    levels.forEach(function (lv) {
+      if (!findOrCreateTag(prefix + ": " + lv, cat.id)) logAt("Error", "CREATE TAGS: Failed to create subtag '" + prefix + ": " + lv + "'");
+    });
   });
 }
 
@@ -451,7 +493,7 @@ function removeTags(domain, settings) {
   }
   loadDomain(settings, domain).criteria.forEach(function (c) {
     var prefix = tagPrefix(c);
-    for (var i = 0; i <= 5; i++) remove(prefix + ": " + i);
+    levelNames(true).forEach(function (lv) { remove(prefix + ": " + lv); });
     remove(prefix);
   });
   remove(DOMAINS[domain].tagParent.name);
@@ -461,6 +503,9 @@ var HOOK_DOMAIN = { "Scene.Update.Post": "scene", "Performer.Update.Post": "perf
 
 function main() {
   var args = (input && (input.Args || input.args)) || {};
+  var hook = args.hookContext;
+  // Most saves from other plugins and tasks never touch tags: leave before the first query.
+  if (hook && !touchesTags(hook)) return { Output: "skipped" };
   try {
     var cfg = readConfig();
     var mode = args.mode;
@@ -468,7 +513,6 @@ function main() {
     var settings = cfg.plugins[PLUGIN_ID] || {};
     var precision = precisionFromUi(cfg.ui);
 
-    var hook = args.hookContext;
     if (hook) {
       var domain = HOOK_DOMAIN[hook.type || hook.Type];
       if (domain) handleHook(domain, hook, settings, precision);
@@ -492,6 +536,7 @@ if (typeof module !== "undefined" && module.exports) {
     coerceBool: coerceBool, coerceFloat: coerceFloat, titleCase: titleCase, roundHalfEven: roundHalfEven,
     precisionFromUi: precisionFromUi, loadGroups: loadGroups, loadCriteria: loadCriteria, loadDomain: loadDomain,
     calculateRating: calculateRating, rewriteKeys: rewriteKeys, normalizeName: normalizeName, DOMAINS: DOMAINS,
+    loadOptions: loadOptions, levelNames: levelNames, touchesTags: touchesTags, TAG_PATTERN: TAG_PATTERN,
   };
 }
 

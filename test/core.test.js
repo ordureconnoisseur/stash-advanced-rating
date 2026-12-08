@@ -109,3 +109,38 @@ test("tag names compare the loose stashapi way", () => {
   assert.equal(core.normalizeName("  Face ★:  4 "), core.normalizeName("face ★ 4"));
   assert.notEqual(core.normalizeName("Face ★: 4"), core.normalizeName("Face ★: 5"));
 });
+
+test("half-step tags count; anything past 5 or off the half grid does not", () => {
+  const d = core.loadDomain({}, "scene");
+  // 4.5 and 3.5 average to 4 -> 80/100 at full-star precision.
+  assert.equal(core.calculateRating(tags("Chemistry ★: 4.5", "Performance ★: 3.5"), d.criteria, d.groups, 20), 80);
+  assert.equal(core.calculateRating(tags("Chemistry ★: 0.5"), d.criteria, d.groups, 1), 10);
+  for (const bad of ["Chemistry ★: 5.5", "Chemistry ★: 4.25", "Chemistry ★: 6", "Chemistry ★: 4."]) {
+    assert.equal(core.calculateRating(tags(bad), d.criteria, d.groups, 1), null, bad);
+  }
+});
+
+test("options: overall mode defaults to auto, unknown values fall back, half stars default off", () => {
+  assert.deepEqual(core.loadOptions({}, "scene"), { mode: "auto", halfStars: false });
+  assert.deepEqual(core.loadOptions({ performer_overall_mode: "Off", performer_half_stars: "true" }, "performer"), { mode: "off", halfStars: true });
+  assert.equal(core.loadOptions({ scene_overall_mode: "manual" }, "scene").mode, "manual");
+  assert.equal(core.loadOptions({ scene_overall_mode: "sometimes" }, "scene").mode, "auto");
+  // One domain's setting does not leak into the other.
+  assert.equal(core.loadOptions({ scene_overall_mode: "off" }, "performer").mode, "auto");
+});
+
+test("level tags: whole steps, or whole and half steps", () => {
+  assert.deepEqual(core.levelNames(false), ["0", "1", "2", "3", "4", "5"]);
+  assert.deepEqual(core.levelNames(true), ["0", "0.5", "1", "1.5", "2", "2.5", "3", "3.5", "4", "4.5", "5"]);
+  for (const lv of core.levelNames(true)) assert.match("Face ★: " + lv, core.TAG_PATTERN);
+});
+
+test("a save that names its fields and leaves tags alone is skipped", () => {
+  assert.equal(core.touchesTags({ inputFields: ["id", "rating100"] }), false);
+  assert.equal(core.touchesTags({ inputFields: ["id", "title", "tag_ids"] }), true);
+  assert.equal(core.touchesTags({ inputFields: ["ids", "tag_ids"] }), true);
+  // No field list (scan, identify): could be a tag change, so it runs.
+  assert.equal(core.touchesTags({ inputFields: null }), true);
+  assert.equal(core.touchesTags({ inputFields: [] }), true);
+  assert.equal(core.touchesTags({}), true);
+});

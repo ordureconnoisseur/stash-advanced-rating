@@ -200,6 +200,25 @@
     user-select: none;
 }
 
+/* Half star: the ☆ glyph with the left half of a ★ laid over it. A pseudo
+   element, so the element's text stays ☆ for themes that read the glyph. */
+.rating-star { position: relative; }
+.rating-star.adv-star-half::before {
+    content: "★";
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 50%;
+    overflow: hidden;
+    color: #ffc107;
+}
+
+/* Refract draws the scene panel's stars as a masked box (font-size 0), so the
+   ::before above is invisible there; colour the left half of the box instead. */
+body.stash-liquid-glass .adv-rating-inline-panel .rating-star.adv-star-half {
+    background-image: linear-gradient(90deg, var(--star, #fbbf24) 50%, transparent 50%) !important;
+}
+
 .rating-star:hover,
 .rating-star.hovered {
     color: #ffda6a;
@@ -590,3 +609,6 @@ body.mv-picking-mode .adv-favourite-card-btn {
 .adv-rating-btn--active {
     box-shadow: 0 0 0 2px rgba(255, 193, 7, 0.5) inset;
 }
+
+/* Overall rating mode picker in the settings panel. */
+.apr-settings .apr-general-control .apr-mode-select { max-width: 100%; width: auto; }

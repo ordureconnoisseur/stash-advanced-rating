@@ -11,7 +11,9 @@
 (function () {
     const PLUGIN_ID = "advancedRating";
     const TAG_SUFFIX = " ★";
-    const CATEGORY_PATTERN = /^(.+?)\s*:\s*([0-5])$/;
+    // "Face ★: 4" or, with half stars, "Face ★: 4.5". Same rule as the backend.
+    const CATEGORY_PATTERN = /^(.+?)\s*:\s*(5|[0-4](?:\.5)?)$/;
+    const OVERALL_MODES = ["auto", "manual", "off"];
     const MIGRATION_TASK_NAME = "Migrate Settings From Old Plugins";
 
     /* ─── GraphQL ────────────────────────────────────────────────────── */
@@ -62,12 +64,32 @@
         if (typeof v === "number") return v !== 0;
         return def;
     }
+    // Same rounding as the backend (Python's round(): halves go to the even
+    // neighbour), so the panel, Recalculate and the save hook agree.
+    function roundHalfEven(x) {
+        const f = Math.floor(x);
+        const diff = x - f;
+        if (diff > 0.5) return f + 1;
+        if (diff < 0.5) return f;
+        return f % 2 === 0 ? f : f + 1;
+    }
     function coerceFloat(v, def) {
         const n = parseFloat(v);
         return Number.isFinite(n) ? n : def;
     }
 
     function tagPrefix(criterion) { return `${criterion.name}${TAG_SUFFIX}`; }
+
+    // Level tag suffixes: "0".."5", plus "0.5".."4.5" with half stars.
+    function levelNames(half) {
+        const out = [];
+        for (let i = 0; i <= 5; i++) {
+            out.push(String(i));
+            if (half && i < 5) out.push(i + ".5");
+        }
+        return out;
+    }
+    const ALL_LEVELS = levelNames(true);
 
     /* ─── Migration trigger ──────────────────────────────────────────── */
     async function runMigrationTask() {
@@ -316,7 +338,17 @@
         }));
     }
 
-    function configFromState(domain, groups, criteria) {
+    // Per-domain options. overall_mode: auto (set the overall rating whenever a
+    // criterion changes), manual (only Recalculate sets it), off (never).
+    function optionsFromConfig(config, domain) {
+        const mode = String(config[domain.prefix + "overall_mode"] || "").trim().toLowerCase();
+        return {
+            mode: OVERALL_MODES.includes(mode) ? mode : "auto",
+            halfStars: coerceBool(config[domain.prefix + "half_stars"], false),
+        };
+    }
+
+    function configFromState(domain, groups, criteria, options) {
         const input = {};
         input[domain.prefix + "group_ids"] = groups.map(g => g.id).join(",");
         input[domain.prefix + "criteria_ids"] = criteria.map(c => c.id).join(",");
@@ -331,6 +363,10 @@
             input[domain.prefix + "enabled_" + c.id] = !!c.enabled;
             input[domain.prefix + "desc_" + c.id] = c.description || "";
         });
+        if (options) {
+            input[domain.prefix + "overall_mode"] = options.mode;
+            input[domain.prefix + "half_stars"] = !!options.halfStars;
+        }
         return input;
     }
 
@@ -338,7 +374,7 @@
         const config = await getPluginConfig();
         const groups = groupsFromConfig(config, domain);
         const criteria = criteriaFromConfig(config, domain, groups).filter(c => c.enabled);
-        return { groups, criteria };
+        return { groups, criteria, options: optionsFromConfig(config, domain) };
     }
 
     /* ─── Shared math: breakdown + computeRating100 ──────────────────── */
@@ -351,7 +387,7 @@
             if (!m) continue;
             const c = byPrefix[m[1].trim()];
             if (!c) continue;
-            scoresByCriterion[c.id] = parseInt(m[2], 10);
+            scoresByCriterion[c.id] = parseFloat(m[2]);
         }
         const groupRows = groups.map(g => {
             const groupCriteria = criteria.filter(c => c.group === g.id);
@@ -375,7 +411,7 @@
         let rating100 = null;
         if (finalAvg !== null) {
             const precision = Math.max(1, parseInt(ratingPrecision, 10) || 10);
-            rating100 = Math.round(Math.round(finalAvg * 20 / precision) * precision);
+            rating100 = roundHalfEven(finalAvg * 20 / precision) * precision;
             rating100 = Math.max(precision, Math.min(100, rating100));
         }
         const totalCriteria = criteria.length;
@@ -401,7 +437,7 @@
             if (!c) continue;
             const bucket = hitsByGroup[c.group];
             if (!bucket) continue;
-            bucket.push({ score: parseInt(m[2], 10), w: parseFloat(c.weight) || 0 });
+            bucket.push({ score: parseFloat(m[2]), w: parseFloat(c.weight) || 0 });
         }
         const totalHits = Object.values(hitsByGroup).reduce((n, arr) => n + arr.length, 0);
         if (totalHits < minimumRequired) return null;
@@ -419,7 +455,7 @@
         const totalW = contributions.reduce((n, c) => n + c.w, 0);
         const finalAvg = contributions.reduce((n, c) => n + c.avg * c.w, 0) / totalW;
         const precision = Math.max(1, parseInt(ratingPrecision, 10) || 10);
-        let r100 = Math.round(Math.round(finalAvg * 20 / precision) * precision);
+        let r100 = roundHalfEven(finalAvg * 20 / precision) * precision;
         r100 = Math.max(precision, Math.min(100, r100));
         return r100;
     }
@@ -453,7 +489,7 @@
         return true;
     }
 
-    async function createMissingTags(domain, criteria) {
+    async function createMissingTags(domain, criteria, halfStars) {
         const enabled = criteria.filter(c => c.enabled);
         if (!enabled.length) return { createdParent: false, createdCategories: 0, createdLevels: 0 };
         const root = await findOrCreateTag(domain.rootTagName, null);
@@ -462,8 +498,8 @@
             const prefix = tagPrefix(c);
             const cat = await findOrCreateTag(prefix, root.id);
             if (cat.created) createdCategories++;
-            for (let i = 0; i <= 5; i++) {
-                const lvl = await findOrCreateTag(`${prefix}: ${i}`, cat.id);
+            for (const lv of levelNames(!!halfStars)) {
+                const lvl = await findOrCreateTag(`${prefix}: ${lv}`, cat.id);
                 if (lvl.created) createdLevels++;
             }
         }
@@ -489,8 +525,8 @@
     async function destroyOrphanSubtrees(orphans) {
         let destroyed = 0;
         for (const t of orphans) {
-            for (let i = 0; i <= 5; i++) {
-                if (await destroyTagByName(`${t.name}: ${i}`)) destroyed++;
+            for (const lv of ALL_LEVELS) {
+                if (await destroyTagByName(`${t.name}: ${lv}`)) destroyed++;
             }
             try {
                 await gqlClient(`mutation TagDestroy($input: TagDestroyInput!) {
@@ -506,8 +542,8 @@
         let destroyed = 0;
         for (const c of criteria) {
             const prefix = tagPrefix(c);
-            for (let i = 0; i <= 5; i++) {
-                if (await destroyTagByName(`${prefix}: ${i}`)) destroyed++;
+            for (const lv of ALL_LEVELS) {
+                if (await destroyTagByName(`${prefix}: ${lv}`)) destroyed++;
             }
             if (await destroyTagByName(prefix)) destroyed++;
         }
@@ -517,7 +553,7 @@
 
     async function renameRatingTags(oldPrefix, newPrefix, rootTagId) {
         const targets = [oldPrefix];
-        for (let i = 0; i <= 5; i++) targets.push(oldPrefix + ": " + i);
+        for (const lv of ALL_LEVELS) targets.push(oldPrefix + ": " + lv);
         let renamedAny = false;
         for (const oldName of targets) {
             const res = await gqlClient(`query FindTags($tag_filter: TagFilterType) {
@@ -832,13 +868,38 @@
     // .ratings-list and .adv-rating-breakdown elements. Each criterion edit
     // saves immediately and live-syncs the overall rating to the Apollo cache.
     // Returns a controller with refresh().
+    // A star's look for a criterion score: full, half or empty. The glyph stays
+    // the source of truth for full stars (themes read it); half stars are a ☆
+    // with the left half of a ★ drawn over it by CSS (.adv-star-half::before).
+    function paintStar(star, score, i) {
+        const fill = score === null ? 'empty' : score >= i ? 'full' : score >= i - 0.5 ? 'half' : 'empty';
+        star.textContent = fill === 'full' ? '★' : '☆';
+        star.classList.toggle('adv-star-full', fill === 'full');
+        star.classList.toggle('adv-star-half', fill === 'half');
+    }
+
+    // The score a click or hover on star i means: with half stars, the left
+    // half of a star is i - 0.5.
+    function starValue(star, i, e, halfStars) {
+        if (!halfStars) return i;
+        const r = star.getBoundingClientRect();
+        return (e.clientX - r.left) < r.width / 2 ? i - 0.5 : i;
+    }
+
     async function mountRatingUI(host, domain, entityId) {
-        const { groups, criteria } = await getRatingModel(domain);
+        const { groups, criteria, options } = await getRatingModel(domain);
         const precision = (await getStashRatingInfo()).precision;
         let entityTags = await domain.fetchEntityTags(entityId);
         // Latest computed overall rating (null when no contributing groups, in
         // which case the hook leaves rating100 untouched so we don't sync).
         let currentRating100 = null;
+
+        // Only mirror the new overall rating when the hook will actually write
+        // it (mode "auto"); otherwise the toolbar would show a value the
+        // database does not have.
+        function syncOverall() {
+            if (options.mode === 'auto') syncRatingToCache(domain, entityId, currentRating100);
+        }
 
         function render() {
             const listContainer = host.querySelector('.ratings-list');
@@ -894,22 +955,33 @@
                         infoIcon.addEventListener('mouseleave', hideRatingTooltip);
                     }
                     const starsDiv = document.createElement('div'); starsDiv.className = 'rating-stars-modal';
+                    const stars = [];
                     for (let i = 1; i <= 5; i++) {
                         const star = document.createElement('span'); star.className = 'rating-star';
-                        star.innerHTML = (score !== null && i <= score) ? '★' : '☆';
-                        star.addEventListener('mouseenter', () => {
-                            starsDiv.querySelectorAll('.rating-star').forEach((s, idx) => {
-                                s.classList.toggle('hovered', idx < i);
+                        paintStar(star, score, i);
+                        stars.push(star);
+                        const preview = (e) => {
+                            const v = starValue(star, i, e, options.halfStars);
+                            stars.forEach((s, idx) => {
+                                s.classList.toggle('hovered', idx < Math.ceil(v));
+                                // Half stars: show exactly what a click would set.
+                                if (options.halfStars) paintStar(s, v, idx + 1);
+                            });
+                        };
+                        star.addEventListener('mouseenter', preview);
+                        if (options.halfStars) star.addEventListener('mousemove', preview);
+                        star.addEventListener('mouseleave', () => {
+                            stars.forEach((s, idx) => {
+                                s.classList.remove('hovered');
+                                if (options.halfStars) paintStar(s, score, idx + 1);
                             });
                         });
-                        star.addEventListener('mouseleave', () => {
-                            starsDiv.querySelectorAll('.rating-star').forEach(s => s.classList.remove('hovered'));
-                        });
-                        star.addEventListener('click', async () => {
+                        star.addEventListener('click', async (e) => {
+                            const v = starValue(star, i, e, options.halfStars);
                             listContainer.style.opacity = '0.5';
-                            if (await updateEntityCriterionTag(domain, entityId, entityTags, prefix, i)) {
+                            if (await updateEntityCriterionTag(domain, entityId, entityTags, prefix, v)) {
                                 entityTags = await domain.fetchEntityTags(entityId); render();
-                                syncRatingToCache(domain, entityId, currentRating100);
+                                syncOverall();
                             }
                             listContainer.style.opacity = '1';
                         });
@@ -921,7 +993,7 @@
                         listContainer.style.opacity = '0.5';
                         if (await updateEntityCriterionTag(domain, entityId, entityTags, prefix, null)) {
                             entityTags = await domain.fetchEntityTags(entityId); render();
-                            syncRatingToCache(domain, entityId, currentRating100);
+                            syncOverall();
                         }
                         listContainer.style.opacity = '1';
                     });
@@ -1000,6 +1072,14 @@
             if (b.contributingGroups.length && b.finalAvg !== null) {
                 const finalTerms = b.contributingGroups.map(r => `${r.avg.toFixed(2)}×${r.group.weight}`);
                 finalBlock.innerHTML = `<b>Final:</b> (${finalTerms.join(' + ')}) ÷ ${b.totalGroupWeight} = <b>${b.finalAvg.toFixed(2)}</b>/5 → <b>${b.rating100}</b>/100`;
+                if (options.mode !== 'auto') {
+                    const note = document.createElement('div');
+                    note.className = 'adv-rating-breakdown-note';
+                    note.innerText = options.mode === 'manual'
+                        ? 'The overall rating changes when you run Recalculate (plugin settings).'
+                        : 'Not applied: the overall rating is yours to set (plugin settings).';
+                    finalBlock.appendChild(note);
+                }
             } else {
                 finalBlock.innerText = 'No contributing groups — rating not updated.';
             }
@@ -1319,6 +1399,8 @@
             const [sceneCriteria, setSceneCriteria] = R.useState(null);
             const [performerGroups, setPerformerGroups] = R.useState(null);
             const [performerCriteria, setPerformerCriteria] = R.useState(null);
+            const [sceneOptions, setSceneOptions] = R.useState(null);
+            const [performerOptions, setPerformerOptions] = R.useState(null);
             const [general, setGeneral] = R.useState(null);
             const [loadError, setLoadError] = R.useState(null);
             const [savingState, setSavingState] = R.useState({ saving: false, message: null, kind: null, scope: null });
@@ -1335,6 +1417,8 @@
                 setSceneCriteria(sc);
                 setPerformerGroups(pg);
                 setPerformerCriteria(pc);
+                setSceneOptions(optionsFromConfig(cfg, sceneDomain));
+                setPerformerOptions(optionsFromConfig(cfg, performerDomain));
                 setGeneral({
                     allow_destructive_actions: coerceBool(cfg.allow_destructive_actions, false),
                     rating_precision: info.precision,
@@ -1411,14 +1495,20 @@
                     return {
                         groups: sceneGroups, setGroups: setSceneGroups,
                         criteria: sceneCriteria, setCriteria: setSceneCriteria,
+                        options: sceneOptions, setOptions: setSceneOptions,
                     };
                 }
                 return {
                     groups: performerGroups, setGroups: setPerformerGroups,
                     criteria: performerCriteria, setCriteria: setPerformerCriteria,
+                    options: performerOptions, setOptions: setPerformerOptions,
                 };
             }
 
+            function updateOptions(domain, patch) {
+                const { setOptions } = getDomainState(domain);
+                setOptions(function (cur) { return Object.assign({}, cur, patch); });
+            }
             function updateCriterion(domain, idx, patch) {
                 const { setCriteria } = getDomainState(domain);
                 setCriteria(function (cur) {
@@ -1513,7 +1603,11 @@
             }
 
             async function recalcAll(domain) {
-                const { groups, criteria } = getDomainState(domain);
+                const { groups, criteria, options } = getDomainState(domain);
+                if (options && options.mode === "off") {
+                    setSavingState({ saving: false, message: "Overall rating is set to Never above, so there is nothing to recalculate.", kind: "info", scope: domain.entityType });
+                    return;
+                }
                 if (!confirm(domain.triggerHelpStrings.recalcConfirm)) return;
                 setSavingState({ saving: true, message: domain.triggerHelpStrings.recalcLoadingMsg, kind: "info", scope: domain.entityType });
                 try {
@@ -1574,7 +1668,7 @@
             }
 
             async function save(domain) {
-                const { groups, criteria } = getDomainState(domain);
+                const { groups, criteria, options } = getDomainState(domain);
                 setSavingState({ saving: true, message: "Saving…", kind: "info", scope: domain.entityType });
                 try {
                     if (!groups.length) throw new Error("At least one group is required");
@@ -1607,7 +1701,7 @@
                         }
                     }
 
-                    const configInput = configFromState(domain, groups, criteria);
+                    const configInput = configFromState(domain, groups, criteria, options);
                     if (general) {
                         configInput.allow_destructive_actions = !!general.allow_destructive_actions;
                     }
@@ -1637,7 +1731,7 @@
                         }
                     }
 
-                    const created = await createMissingTags(domain, criteria);
+                    const created = await createMissingTags(domain, criteria, options && options.halfStars);
                     const createPieces = [];
                     if (created.createdParent) createPieces.push("parent tag");
                     if (created.createdCategories) createPieces.push(created.createdCategories + " criterion tag(s)");
@@ -1651,9 +1745,54 @@
             }
 
             /* ─── Render helpers (per-domain blocks) ─────────────────── */
+            function renderDomainOptions(domain, options) {
+                const idPrefix = domain.descIdPrefix;
+                const noun = domain.triggerHelpStrings.modalSubject;
+                return [
+                    R.createElement("div", { key: idPrefix + "opt-mode", className: "setting" },
+                        R.createElement("div", null,
+                            R.createElement("h3", null, "Overall rating"),
+                            R.createElement("div", { className: "sub-heading" },
+                                "When the plugin sets the " + noun + "'s overall Stash rating from the criteria. ",
+                                R.createElement("strong", null, "Only when I recalculate"),
+                                " pauses it, for example while other plugin tasks are busy; Recalculate catches up afterwards. ",
+                                R.createElement("strong", null, "Never"),
+                                " keeps the criteria but leaves the overall rating to you.")),
+                        R.createElement("div", { className: "apr-general-control" },
+                            R.createElement("select", {
+                                className: "form-control apr-mode-select",
+                                value: options.mode,
+                                onChange: function (e) { updateOptions(domain, { mode: e.target.value }); },
+                            },
+                                R.createElement("option", { value: "auto" }, "Every time a criterion changes"),
+                                R.createElement("option", { value: "manual" }, "Only when I recalculate"),
+                                R.createElement("option", { value: "off" }, "Never")))),
+                    R.createElement("div", { key: idPrefix + "opt-half", className: "setting" },
+                        R.createElement("div", null,
+                            R.createElement("h3", null, "Half stars"),
+                            R.createElement("div", { className: "sub-heading" },
+                                "Rate a criterion in half stars: click the left half of a star. Save adds the half-step tags (",
+                                R.createElement("code", null, "Name ★: 4.5"),
+                                "). Half-step tags count towards the rating either way.")),
+                        R.createElement("div", { className: "apr-general-control" },
+                            R.createElement("div", { className: "custom-control custom-switch" },
+                                R.createElement("input", {
+                                    type: "checkbox",
+                                    className: "custom-control-input",
+                                    id: idPrefix + "apr-half-stars",
+                                    checked: !!options.halfStars,
+                                    onChange: function (e) { updateOptions(domain, { halfStars: e.target.checked }); },
+                                }),
+                                R.createElement("label", {
+                                    className: "custom-control-label",
+                                    htmlFor: idPrefix + "apr-half-stars",
+                                })))),
+                ];
+            }
+
             function renderDomainSection(domain) {
-                const { groups, criteria } = getDomainState(domain);
-                if (!groups || !criteria) return null;
+                const { groups, criteria, options } = getDomainState(domain);
+                if (!groups || !criteria || !options) return null;
                 const idPrefix = domain.descIdPrefix; // "scene-" or "performer-"
                 const editingDescId = editingDesc[domain.entityType];
 
@@ -1681,7 +1820,7 @@
                                 onChange: function (e) { updateGroup(domain, idx, { weight: coerceFloat(e.target.value, 1) }); },
                             }),
                             R.createElement("span", { className: "apr-group-usage" },
-                                usingCount + " criterion" + (usingCount === 1 ? "" : "ia")),
+                                usingCount + (usingCount === 1 ? " criterion" : " criteria")),
                             R.createElement("div", { className: "apr-row-actions" },
                                 R.createElement("button", { type: "button", className: "btn btn-secondary btn-sm", title: "Move up", disabled: idx === 0, onClick: function () { moveGroup(domain, idx, -1); } }, "↑"),
                                 R.createElement("button", { type: "button", className: "btn btn-secondary btn-sm", title: "Move down", disabled: idx === groups.length - 1, onClick: function () { moveGroup(domain, idx, 1); } }, "↓"),
@@ -1782,6 +1921,7 @@
 
                 return R.createElement(R.Fragment, { key: domain.entityType },
                     R.createElement("h2", { className: "apr-domain-heading", style: { marginTop: "1.5rem" } }, domain.labelPlural),
+                    renderDomainOptions(domain, options),
                     R.createElement("div", { className: "setting" },
                         R.createElement("div", null,
                             R.createElement("h3", null, "Groups"),
@@ -1812,8 +1952,10 @@
                         R.createElement("button", {
                             type: "button",
                             className: "btn btn-secondary",
-                            disabled: savingState.saving,
-                            title: "Walk every " + domain.triggerHelpStrings.modalSubject + " and update its rating from existing tags",
+                            disabled: savingState.saving || options.mode === "off",
+                            title: options.mode === "off"
+                                ? "Overall rating is set to Never above"
+                                : "Walk every " + domain.triggerHelpStrings.modalSubject + " and update its rating from existing tags",
                             onClick: function () { recalcAll(domain); },
                         }, "Recalculate all " + domain.labelPlural.toLowerCase()),
                         R.createElement("button", {
@@ -1865,7 +2007,7 @@
                     : null;
 
             // While loading or mid-migration, show banner + placeholder
-            if (general === null || sceneCriteria === null || performerCriteria === null) {
+            if (general === null || sceneCriteria === null || performerCriteria === null || sceneOptions === null || performerOptions === null) {
                 return R.createElement("div", { className: "plugin-settings apr-settings" },
                     migrationBanner,
                     R.createElement("div", { className: "setting" },
